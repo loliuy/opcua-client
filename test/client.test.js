@@ -275,12 +275,19 @@ test('ignores stale handshake state callbacks arriving after connect resolves', 
     disconnectAsync: async () => {},
   });
   const client = new OpcUaClient({ endpoint: 'opc.tcp://test:4840' });
+  const states = [];
+  client.on('state', state => states.push(state.state));
   await client.connect();
   // Late TSFN events from the initial handshake must not downgrade connected state.
   stateCallback({
     state: 'reconnecting', connected: false, recoverable: true,
     terminal: false, statusCode: 'Good', sequence: 2, sessionGeneration: 0,
   });
+  stateCallback({
+    state: 'connected', reason: 'session-activated', connected: true, terminal: false,
+    statusCode: 'Good', sequence: 4, sessionGeneration: 1,
+  });
+  assert.deepEqual(states, ['connected']);
   assert.equal(client.getState().state, 'connected');
   assert.deepEqual(await client.readMany([{ nodeId: 'ns=2;i=1' }]), [{ nodeId: 'ns=2;i=1' }]);
 
@@ -291,6 +298,46 @@ test('ignores stale handshake state callbacks arriving after connect resolves', 
   });
   assert.equal(client.getState().state, 'reconnecting');
   await client.disconnect();
+});
+
+test('preserves a reconnecting session reported before connect resolves', async () => {
+  setAddonForTests({
+    connectAsync: async (_options, callback) => {
+      callback({ state: 'reconnecting', connected: false, sequence: 5, sessionGeneration: 1 });
+      return 22;
+    },
+    disconnectAsync: async () => {},
+  });
+  const client = new OpcUaClient({ endpoint: 'opc.tcp://test:4840' });
+  await client.connect();
+  assert.equal(client.getState().state, 'reconnecting');
+  await assert.rejects(client.connect(), { code: 'OPCUA_RECONNECTING' });
+  await client.disconnect();
+});
+
+test('processes a terminal callback already visible in the connect diagnostics', async (t) => {
+  let onState;
+  let disconnects = 0;
+  setAddonForTests({
+    connectAsync: async (_options, callback) => {
+      onState = callback;
+      return 22;
+    },
+    getClientDiagnostics: () => ({
+      connection: { state: 'failed', connected: false, stateSequence: 5, sessionGeneration: 1 },
+    }),
+    disconnectAsync: async () => { disconnects += 1; },
+  });
+  const client = new OpcUaClient({ endpoint: 'opc.tcp://test:4840' });
+  t.after(() => client.disconnect());
+  await client.connect();
+  onState({
+    state: 'failed', connected: false, terminal: true, statusCode: 'BadConnectionClosed',
+    sequence: 5, sessionGeneration: 1,
+  });
+  assert.equal(disconnects, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(client.getState().state, 'backoff');
 });
 
 test('polling and subscription retries respect a pending reconnect and resume after recovery', async (t) => {
